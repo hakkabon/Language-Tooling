@@ -48,6 +48,11 @@ public struct EmbeddedLanguageProvider: LanguageToolingProvider {
             host: host.makeToolingSession(),
             providers: embedded, resolver: resolver)
     }
+
+    public func makeToolingSession(documentURI: String) -> any LanguageToolingSession {
+        EmbeddedLanguageSession(host: host.makeToolingSession(documentURI: documentURI),
+                                providers: embedded, resolver: resolver)
+    }
 }
 
 private actor EmbeddedLanguageSession: LanguageToolingSession {
@@ -61,6 +66,8 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
     private let providers: [String: any LanguageToolingProvider]
     private let resolver: any EmbeddedLanguageRegionResolver
     private var children: [String: ChildState] = [:]
+    private var analyzing = false
+    private var hostQueriesValid = false
     private var currentText: String?
     private var currentRevision: SourceRevision?
     private var currentAnalysis: LanguageProviderAnalysis?
@@ -78,6 +85,10 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
         if let change, change.after != snapshot {
             throw LanguageProviderError.inconsistentChange
         }
+        guard !analyzing else { throw LanguageToolingError.documentUpdateInProgress }
+        analyzing = true
+        hostQueriesValid = false
+        defer { analyzing = false }
         let hostAnalysis = try await host.analyze(snapshot, change: change)
         let previousRegionCount = children.count
         let regions = validRegions(resolver.regions(in: snapshot), snapshot: snapshot)
@@ -171,7 +182,26 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
         currentText = snapshot.text
         currentRevision = snapshot.revision
         currentAnalysis = result
+        hostQueriesValid = true
         return result
+    }
+
+    /// Host locations already use whole-document coordinates. Do not route
+    /// a child-region position to the host: embedded queries need their own
+    /// source-map/URI handling and are not implemented by this forwarding path.
+    func definition(at position: ToolingPosition) async throws -> ToolingLocation? {
+        guard !analyzing else { throw LanguageToolingError.documentUpdateInProgress }
+        guard hostQueriesValid, let text = currentText, let revision = currentRevision,
+              let analysis = currentAnalysis else { throw LanguageToolingError.documentNotAnalyzed }
+        guard let offset = SourceLineMap(text).offset(of: position) else {
+            throw LanguageToolingError.invalidPosition(position)
+        }
+        if analysis.embeddedRegions.contains(where: { $0.range.location <= offset && offset < $0.range.upperBound }) { return nil }
+        let location = try await host.definition(at: position)
+        guard !analyzing, hostQueriesValid, currentRevision == revision else {
+            throw LanguageToolingError.documentUpdateInProgress
+        }
+        return location
     }
 
     func semanticTokens() async throws -> ToolingSemanticTokensResult {

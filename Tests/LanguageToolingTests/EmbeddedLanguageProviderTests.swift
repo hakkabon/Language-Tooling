@@ -107,3 +107,85 @@ private actor MockSession: LanguageToolingSession {
                     rebuilt: change == nil ? 1 : 0)]))])
     }
 }
+
+extension EmbeddedLanguageProviderTests {
+    @Test func hostDefinitionsPreserveDocumentURIAndDoNotCaptureIslands() async throws {
+        let provider = EmbeddedLanguageProvider(host: DefinitionHost(), embedded: [MockProvider(id: "css", classification: "identifier")], resolver: MarkerResolver())
+        let session = provider.makeToolingSession(documentURI: "file:///workspace/example.md")
+        _ = try await session.analyze(.init(text: "outside <style>code</style>", revision: .init(1)), change: nil)
+        let result = try await session.definition(at: .init(line: 0, character: 0))
+        #expect(result?.uri == "file:///workspace/example.md")
+        #expect(result?.range.start == .init(line: 0, character: 0))
+        #expect(try await session.definition(at: .init(line: 0, character: 16)) == nil)
+    }
+    @Test func hostDefinitionsRejectMissingAnalysisAndInvalidPositions() async throws {
+        let session = EmbeddedLanguageProvider(host: DefinitionHost(), embedded: [], resolver: MarkerResolver()).makeToolingSession()
+        await #expect(throws: LanguageToolingError.documentNotAnalyzed) {
+            try await session.definition(at: .init(line: 0, character: 0))
+        }
+        _ = try await session.analyze(.init(text: "body", revision: .init(1)), change: nil)
+        await #expect(throws: LanguageToolingError.invalidPosition(.init(line: 3, character: 0))) {
+            try await session.definition(at: .init(line: 3, character: 0))
+        }
+    }
+}
+
+private struct DefinitionHost: LanguageToolingProvider {
+    let gate: DefinitionQueryGate?
+    init(gate: DefinitionQueryGate? = nil) { self.gate = gate }
+    var descriptor: LanguageProviderDescriptor {
+        .init(id: "host", displayName: "Host", fileExtensions: [], distribution: .hostDefined, capabilities: [.semantics])
+    }
+    func makeToolingSession() -> any LanguageToolingSession { DefinitionHostSession(uri: "default://host", gate: gate) }
+    func makeToolingSession(documentURI: String) -> any LanguageToolingSession { DefinitionHostSession(uri: documentURI, gate: gate) }
+}
+private actor DefinitionHostSession: LanguageToolingSession {
+    let uri: String
+    let gate: DefinitionQueryGate?
+    init(uri: String, gate: DefinitionQueryGate?) { self.uri = uri; self.gate = gate }
+    func analyze(_ snapshot: SourceSnapshot, change: SourceChange?) async throws -> LanguageProviderAnalysis {
+        if snapshot.text == "fail" { throw LanguageToolingError.mismatchedAnalysis }
+        return .init(languageID: "host", revision: snapshot.revision)
+    }
+    func definition(at position: ToolingPosition) async throws -> ToolingLocation? {
+        if let gate { await gate.pause() }
+        return .init(uri: uri, range: .init(start: .init(line: 0, character: 0), end: .init(line: 0, character: 1)))
+    }
+}
+
+private actor DefinitionQueryGate {
+    var started = false
+    var paused: CheckedContinuation<Void, Never>?
+    var waiter: CheckedContinuation<Void, Never>?
+    func pause() async {
+        started = true
+        waiter?.resume(); waiter = nil
+        await withCheckedContinuation { paused = $0 }
+    }
+    func waitUntilStarted() async {
+        if !started { await withCheckedContinuation { waiter = $0 } }
+    }
+    func release() { paused?.resume(); paused = nil }
+}
+extension EmbeddedLanguageProviderTests {
+    @Test func hostQueryIsRejectedIfAnEditCompletesWhileItAwaits() async throws {
+        let gate = DefinitionQueryGate()
+        let session = EmbeddedLanguageProvider(host: DefinitionHost(gate: gate), embedded: [], resolver: MarkerResolver()).makeToolingSession()
+        _ = try await session.analyze(.init(text: "body", revision: .init(1)), change: nil)
+        let query = Task { try await session.definition(at: .init(line: 0, character: 0)) }
+        await gate.waitUntilStarted()
+        _ = try await session.analyze(.init(text: "next", revision: .init(2)), change: nil)
+        await gate.release()
+        await #expect(throws: LanguageToolingError.documentUpdateInProgress) { try await query.value }
+    }
+    @Test func failedUpdateCannotExposeHostStateFromAnotherRevision() async throws {
+        let session = EmbeddedLanguageProvider(host: DefinitionHost(), embedded: [], resolver: MarkerResolver()).makeToolingSession()
+        _ = try await session.analyze(.init(text: "body", revision: .init(1)), change: nil)
+        await #expect(throws: LanguageToolingError.mismatchedAnalysis) {
+            try await session.analyze(.init(text: "fail", revision: .init(2)), change: nil)
+        }
+        await #expect(throws: LanguageToolingError.documentNotAnalyzed) {
+            try await session.definition(at: .init(line: 0, character: 0))
+        }
+    }
+}

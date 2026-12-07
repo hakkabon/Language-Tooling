@@ -67,3 +67,12 @@ Cross-file policy remains language-owned. A `LanguageToolingProjectResolver`
 receives deterministic project snapshots and implements imports, visibility,
 overload selection, and project symbol identity. Providers may override the
 URI-aware session factory so every location refers to the actual document.
+
+### Definition queries through embedded-language hosts
+
+`EmbeddedLanguageProvider` forwards host definition queries using whole-document
+coordinates and preserves the URI passed to `makeToolingSession(documentURI:)`.
+Queries before successful analysis, during an update, or superseded while awaiting
+a host response are rejected. A failed update invalidates host-query state.
+Positions inside active embedded regions are not sent to the host; child
+query routing requires its own coordinate and URI mapping and remains separate.
