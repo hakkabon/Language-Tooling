@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v13), .iOS(.v14)],
     products: [
         .library(name: "LanguageTooling", targets: ["LanguageTooling"]),
+        .library(name: "LanguageToolingLSP", targets: ["LanguageToolingLSP"]),
         .library(
             name: "LanguageToolingFormatting",
             targets: ["LanguageToolingFormatting"]),
@@ -20,6 +21,10 @@ let package = Package(
         .package(url: "https://github.com/hakkabon/Incremental-Parsing.git", .upToNextMinor(from: "0.33.0")),
     ],
     targets: [
+        .target(name: "LanguageToolingLSP", dependencies: ["LanguageTooling",
+            .product(name: "IncrementalParsing", package: "Incremental-Parsing")]),
+        .testTarget(name: "LanguageToolingLSPTests", dependencies: ["LanguageToolingLSP", "LanguageTooling",
+            .product(name: "IncrementalParsing", package: "Incremental-Parsing")]),
         .target(
             name: "LanguageTooling",
             dependencies: [

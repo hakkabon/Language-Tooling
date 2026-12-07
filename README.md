@@ -76,3 +76,19 @@ Queries before successful analysis, during an update, or superseded while awaiti
 a host response are rejected. A failed update invalidates host-query state.
 Positions inside active embedded regions are not sent to the host; child
 query routing requires its own coordinate and URI mapping and remains separate.
+
+### Provider-driven LSP transport
+
+The optional `LanguageToolingLSP` product contains `LSPFrameDecoder`,
+`LanguageServerStdio` and `ProviderLanguageServer`. It is independent of AppKit
+and individual languages. The frame decoder and driver are shared with the
+LaTeX server; the provider endpoint is used by the Markdown server.
+
+Configure supported definition queries explicitly and supply a recovery-spelling
+closure to enable quick-fix code actions. Terminal categories are never assumed
+to be editable text. Actions use client-versioned document edits. Message dispatch
+is serial; cancellation notifications do not preempt already-running analysis.
+Single changes retain provider incremental state, while validated sequential
+batches use a conservative full replacement. The server reads/writes protocol
+pipes only, never source files. See Markdown-LanguageKit/Docs/LanguageServer.md
+for the end-to-end trial and client configuration.
