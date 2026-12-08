@@ -20,15 +20,21 @@ public actor ProviderLanguageServer {
     private let provider: any LanguageToolingProvider
     private let name: String
     private let supportsDefinitions: Bool
+    private let supportsReferences: Bool
+    private let supportsRename: Bool
+    private var renameEnabled = false
     private let replacement: RecoveryReplacement?
     private var quickFixesEnabled = false
     private var state = State.new
     private var documents: [String: Document] = [:]
     public private(set) var terminationStatus: Int32?
     public init(provider: any LanguageToolingProvider, name: String, supportsDefinitions: Bool = false,
-                recoveryReplacement: RecoveryReplacement? = nil) {
+                recoveryReplacement: RecoveryReplacement? = nil,
+                supportsReferences: Bool = false, supportsRename: Bool = false) {
         self.provider = provider; self.name = name; self.supportsDefinitions = supportsDefinitions
         replacement = recoveryReplacement
+        self.supportsReferences = supportsReferences
+        self.supportsRename = supportsRename
     }
 
     public func process(_ body: Data) async -> [Data] {
@@ -57,19 +63,10 @@ public actor ProviderLanguageServer {
                 "textDocumentSync": ["openClose": true, "change": 2]]
             capabilities["definitionProvider"] = supportsDefinitions
             let client = parameters["capabilities"] as? [String: Any] ?? [:]
-            let workspace = client["workspace"] as? [String: Any] ?? [:]
-            let edits = workspace["workspaceEdit"] as? [String: Any] ?? [:]
-            let textDocument = client["textDocument"] as? [String: Any] ?? [:]
-            let actions = textDocument["codeAction"] as? [String: Any] ?? [:]
-            let literals = actions["codeActionLiteralSupport"] as? [String: Any] ?? [:]
-            let kinds = (literals["codeActionKind"] as? [String: Any])?["valueSet"] as? [String] ?? []
-            // Do not send an unversioned fallback edit to a client that cannot
-            // reject stale actions. Literal code actions are also negotiated.
-            let versioned = (edits["documentChanges"] as? NSNumber).map {
-                CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue
-            } ?? false
-            quickFixesEnabled = replacement != nil && versioned
-                && kinds.contains { $0.isEmpty || $0 == "quickfix" || "quickfix".hasPrefix($0 + ".") }
+            renameEnabled = supportsRename && LSPCodeActions.supportsVersionedEdits(client)
+            capabilities["referencesProvider"] = supportsReferences
+            if renameEnabled { capabilities["renameProvider"] = ["prepareProvider": true] }
+            quickFixesEnabled = replacement != nil && LSPCodeActions.supportsQuickFixes(client)
             if quickFixesEnabled { capabilities["codeActionProvider"] = ["codeActionKinds": ["quickfix"]] }
             state = .running
             return encode([success(id, ["capabilities": capabilities, "serverInfo": ["name": name]])])
@@ -152,6 +149,47 @@ public actor ProviderLanguageServer {
                 if let target { result = ["uri": target.uri, "range": wire(target.range)] }
                 else { result = NSNull() }
                 return encode([success(id, result)])
+            case "textDocument/references":
+                guard let id else { return [] }
+                guard supportsReferences else { return encode([failure(id, -32601, "References are not supported")]) }
+                let doc = try document(params)
+                let point = try position(params["position"], text: doc.snapshot.text)
+                let context = try object(params["context"])
+                guard let flag = context["includeDeclaration"] as? NSNumber,
+                      CFGetTypeID(flag) == CFBooleanGetTypeID() else { throw Invalid.params }
+                let locations = try await doc.tooling.references(at: point, includeDeclaration: flag.boolValue)
+                return encode([success(id, locations.map { ["uri": $0.uri, "range": wire($0.range)] })])
+            case "textDocument/prepareRename":
+                guard let id else { return [] }
+                guard renameEnabled else { return encode([failure(id, -32601, "Versioned rename is not supported")]) }
+                let doc = try document(params)
+                let point = try position(params["position"], text: doc.snapshot.text)
+                let target = try await doc.tooling.prepareRename(at: point)
+                let result: Any = target.map { ["range": wire($0.range), "placeholder": $0.placeholder] as Any } ?? NSNull()
+                return encode([success(id, result)])
+            case "textDocument/rename":
+                guard let id else { return [] }
+                guard renameEnabled else { return encode([failure(id, -32601, "Versioned rename is not supported")]) }
+                let doc = try document(params)
+                let point = try position(params["position"], text: doc.snapshot.text)
+                guard let name = params["newName"] as? String else { throw Invalid.params }
+                let edits = try await doc.tooling.rename(at: point, to: name)
+                var previousEnd = 0
+                for edit in edits.sorted(by: { $0.range.location < $1.range.location }) {
+                    guard edit.range.location >= previousEnd, edit.range.upperBound <= doc.snapshot.utf16Count,
+                          Range(NSRange(location: edit.range.location, length: edit.range.length), in: doc.snapshot.text) != nil else {
+                        throw LanguageToolingError.mismatchedAnalysis
+                    }
+                    previousEnd = edit.range.upperBound
+                }
+                let map = SourceLineMap(doc.snapshot.text)
+                // A document provider cannot edit another document implicitly.
+                // Project providers use their own workspace binding closure.
+                let changes: [[String: Any]] = edits.map {
+                    ["range": wire(map.toolingRange($0.range)), "newText": $0.replacement]
+                }
+                return encode([success(id, ["documentChanges": [[
+                    "textDocument": ["uri": doc.uri, "version": doc.version], "edits": changes]]])])
             case "textDocument/codeAction":
                 guard let id else { return [] }
                 let doc = try document(params)
@@ -160,13 +198,15 @@ public actor ProviderLanguageServer {
                 guard context["diagnostics"] is [[String: Any]] else { throw Invalid.params }
                 if let raw = context["only"] {
                     guard let only = raw as? [String] else { throw Invalid.params }
-                    if !only.contains(where: { $0 == "quickfix" || "quickfix".hasPrefix($0 + ".") }) {
+                    if !only.contains(where: { $0.isEmpty || $0 == "quickfix" || "quickfix".hasPrefix($0 + ".") }) {
                         return encode([success(id, [])])
                     }
                 }
                 return encode([success(id, actions(doc, requested: range))])
             default: return id.map { encode([failure($0, -32601, "Method not found: \(method)")]) } ?? []
             }
+        } catch let error as ToolingRenameError {
+            return reject(id, method: method, code: -32803, message: error.reason)
         } catch Invalid.params {
             return reject(id, method: method, code: -32602, message: "Invalid parameters or stale document version")
         } catch {
@@ -180,25 +220,13 @@ public actor ProviderLanguageServer {
             "diagnostics": doc.analysis.diagnostics.map { diagnostic($0, text: doc.snapshot.text) }]]
     }
     private func diagnostic(_ item: LanguageProviderDiagnostic, text: String) -> [String: Any] {
-        let severity: Int = switch item.severity { case .error: 1; case .warning: 2; case .information: 3 }
-        return ["range": wire(SourceLineMap(text).toolingRange(item.range)), "severity": severity,
-                "code": item.id, "source": provider.descriptor.id, "message": item.message]
+        LSPCodeActions.diagnostic(item, source: text, name: provider.descriptor.id)
     }
     private func actions(_ doc: Document, requested: SourceRange) -> [[String: Any]] {
         guard quickFixesEnabled, let replacement else { return [] }
-        let map = SourceLineMap(doc.snapshot.text)
-        return doc.analysis.recoveryEdits.compactMap { fix in
-            guard let id = fix.diagnosticID, let issue = doc.analysis.diagnostics.first(where: { $0.id == id }),
-                  issue.range.location <= requested.upperBound && requested.location <= issue.range.upperBound,
-                  let text = replacement(fix.action),
-                  Range(NSRange(location: fix.range.location, length: fix.range.length), in: doc.snapshot.text) != nil else { return nil }
-            // Versioned documentChanges make cached actions rejectable by the
-            // client after an edit, even if the insertion offset still exists.
-            return ["title": text.isEmpty ? "Remove unexpected text" : "Insert or replace with ‘\(text)’", "kind": "quickfix",
-                "diagnostics": [diagnostic(issue, text: doc.snapshot.text)],
-                "edit": ["documentChanges": [["textDocument": ["uri": doc.uri, "version": doc.version],
-                    "edits": [["range": wire(map.toolingRange(fix.range)), "newText": text]]]]]]
-        }
+        return LSPCodeActions.quickFixes(uri: doc.uri, version: doc.version, source: doc.snapshot.text,
+            diagnostics: doc.analysis.diagnostics, repairs: doc.analysis.recoveryEdits,
+            requested: requested, diagnosticSource: provider.descriptor.id, replacement: replacement)
     }
     private enum Invalid: Error { case params }
     private func document(_ params: [String: Any]) throws -> Document {

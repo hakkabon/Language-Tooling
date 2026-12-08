@@ -175,3 +175,20 @@ public extension Sequence where Element: Identifiable, Element.ID: Hashable {
         return filter { identities.insert($0.id).inserted }
     }
 }
+
+/// The selected language-owned name; the range may be narrower than its syntax
+/// node (for example a citation key inside a comma-separated citation command).
+public struct ToolingRenameTarget: Hashable, Codable, Sendable {
+    public let range: ToolingRange
+    public let placeholder: String
+    public init(range: ToolingRange, placeholder: String) {
+        self.range = range
+        self.placeholder = placeholder
+    }
+}
+
+/// A well-formed rename request that language semantics cannot safely perform.
+public struct ToolingRenameError: Error, Sendable {
+    public let reason: String
+    public init(_ reason: String) { self.reason = reason }
+}

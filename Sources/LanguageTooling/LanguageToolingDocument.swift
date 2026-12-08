@@ -94,6 +94,21 @@ public actor LanguageToolingDocument {
         return try await session.references(at: position)
     }
 
+    public func references(at position: ToolingPosition, includeDeclaration: Bool) async throws -> [ToolingLocation] {
+        try requireDocument()
+        return try await session.references(at: position, includeDeclaration: includeDeclaration)
+    }
+
+    public func prepareRename(at position: ToolingPosition) async throws -> ToolingRenameTarget? {
+        try requireDocument()
+        return try await session.prepareRename(at: position)
+    }
+
+    public func rename(at position: ToolingPosition, to newName: String) async throws -> [ToolingTextEdit] {
+        try requireDocument()
+        return try await session.rename(at: position, to: newName)
+    }
+
     public func semanticTokens() async throws -> ToolingSemanticTokensResult {
         try requireDocument()
         return try await session.semanticTokens()

@@ -23,6 +23,12 @@ public protocol LanguageToolingSession: LanguageProviderSession {
     func hover(at position: ToolingPosition) async throws -> ToolingHover?
     func references(at position: ToolingPosition) async throws
         -> [ToolingLocation]
+    func references(at position: ToolingPosition, includeDeclaration: Bool) async throws
+        -> [ToolingLocation]
+    func prepareRename(at position: ToolingPosition) async throws -> ToolingRenameTarget?
+    /// Edits are in the current analyzed source revision. Validation, including
+    /// collision/capture policy, belongs to the language session, not the host.
+    func rename(at position: ToolingPosition, to newName: String) async throws -> [ToolingTextEdit]
     func semanticTokens() async throws -> ToolingSemanticTokensResult
 }
 
@@ -52,6 +58,20 @@ public extension LanguageToolingSession {
     func references(at position: ToolingPosition) async throws
         -> [ToolingLocation] {
         throw LanguageToolingError.unsupportedOperation("references")
+    }
+
+    func references(at position: ToolingPosition, includeDeclaration: Bool) async throws -> [ToolingLocation] {
+        let locations = try await references(at: position)
+        guard !includeDeclaration, let declaration = try await definition(at: position) else { return locations }
+        return locations.filter { $0 != declaration }
+    }
+
+    func prepareRename(at position: ToolingPosition) async throws -> ToolingRenameTarget? {
+        throw LanguageToolingError.unsupportedOperation("prepareRename")
+    }
+
+    func rename(at position: ToolingPosition, to newName: String) async throws -> [ToolingTextEdit] {
+        throw LanguageToolingError.unsupportedOperation("rename")
     }
 
     func semanticTokens() async throws -> ToolingSemanticTokensResult {

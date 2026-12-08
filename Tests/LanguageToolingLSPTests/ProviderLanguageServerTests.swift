@@ -9,7 +9,8 @@ struct ProviderLanguageServerTests {
     private let uri = "untitled:example"
     private func server() -> ProviderLanguageServer {
         .init(provider: WireProvider(), name: "test", supportsDefinitions: true,
-              recoveryReplacement: { if case .insert("]", _) = $0 { return "]" }; return nil })
+              recoveryReplacement: { if case .insert("]", _) = $0 { return "]" }; return nil },
+              supportsReferences: true, supportsRename: true)
     }
     private func send(_ server: ProviderLanguageServer, _ method: String, _ params: [String: Any] = [:], id: Int? = nil) async throws -> [[String: Any]] {
         var value: [String: Any] = ["jsonrpc": "2.0", "method": method, "params": params]
@@ -129,6 +130,45 @@ struct ProviderLanguageServerTests {
         _ = try await send(server, "textDocument/didChange", ["textDocument": ["uri": uri, "version": 2], "contentChanges": [["text": "ok["]]])
         #expect(try version(await actions(server)) == 2)
     }
+    @Test func referencesHonorDeclarationFlagAndRenameCarriesCurrentVersion() async throws {
+        let server = server()
+        let initialized = try await send(server, "initialize", id: 1)
+        let caps = (initialized[0]["result"] as? [String: Any])?["capabilities"] as? [String: Any]
+        #expect(caps?["referencesProvider"] as? Bool == true)
+        #expect((caps?["renameProvider"] as? [String: Any])?["prepareProvider"] as? Bool == true)
+        _ = try await open(server, text: "target", version: 8)
+        for include in [true, false] {
+            let response = try await send(server, "textDocument/references", ["textDocument": ["uri": uri],
+                "position": point(1), "context": ["includeDeclaration": include]], id: 2)
+            #expect((response[0]["result"] as? [Any])?.count == (include ? 1 : 0))
+        }
+        let target = try await send(server, "textDocument/prepareRename", ["textDocument": ["uri": uri], "position": point(1)], id: 3)
+        #expect((target[0]["result"] as? [String: Any])?["placeholder"] as? String == "target")
+        let response = try await send(server, "textDocument/rename", ["textDocument": ["uri": uri], "position": point(1), "newName": "next"], id: 4)
+        let result = try #require(response[0]["result"] as? [String: Any])
+        let changes = try #require(result["documentChanges"] as? [[String: Any]])
+        #expect((changes[0]["textDocument"] as? [String: Any])?["version"] as? Int == 8)
+        let rejected = try await send(server, "textDocument/rename", ["textDocument": ["uri": uri], "position": point(1), "newName": "bad"], id: 5)
+        #expect((rejected[0]["error"] as? [String: Any])?["code"] as? Int == -32803)
+        let outside = try await send(server, "textDocument/rename", ["textDocument": ["uri": uri], "position": point(1), "newName": "outside"], id: 6)
+        #expect((outside[0]["error"] as? [String: Any])?["code"] as? Int == -32603)
+        let malformed = try await send(server, "textDocument/references", ["textDocument": ["uri": uri], "position": point(1), "context": ["includeDeclaration": 1]], id: 7)
+        #expect((malformed[0]["error"] as? [String: Any])?["code"] as? Int == -32602)
+    }
+    @Test func renameRequiresVersionedEditsAndRejectsSplitSurrogates() async throws {
+        let server = server()
+        let initialized = try await send(server, "initialize", ["capabilities": [:]], id: 1)
+        let caps = (initialized[0]["result"] as? [String: Any])?["capabilities"] as? [String: Any]
+        #expect(caps?["renameProvider"] == nil)
+        _ = try await open(server, text: "target")
+        let disabled = try await send(server, "textDocument/rename", ["textDocument": ["uri": uri], "position": point(1), "newName": "next"], id: 2)
+        #expect((disabled[0]["error"] as? [String: Any])?["code"] as? Int == -32601)
+        let enabled = self.server(); _ = try await send(enabled, "initialize", id: 1)
+        _ = try await open(enabled, text: "😀target")
+        let split = try await send(enabled, "textDocument/prepareRename", ["textDocument": ["uri": uri], "position": point(1)], id: 3)
+        #expect((split[0]["error"] as? [String: Any])?["code"] as? Int == -32602)
+    }
+
 }
 private struct WireProvider: LanguageToolingProvider {
     var descriptor: LanguageProviderDescriptor { .init(id: "test", displayName: "Test", fileExtensions: [], distribution: .hostDefined, capabilities: [.diagnostics, .recovery, .semantics]) }
@@ -148,6 +188,17 @@ private actor WireSession: LanguageToolingSession {
         }
         return .init(languageID: "test", revision: snapshot.revision, diagnostics: diagnostics, recoveryEdits: edits)
     }
+    func references(at position: ToolingPosition) async throws -> [ToolingLocation] {
+        [try await definition(at: position)!]
+    }
+    func prepareRename(at position: ToolingPosition) async throws -> ToolingRenameTarget? {
+        .init(range: .init(start: .init(line: 0, character: 0), end: .init(line: 0, character: 6)), placeholder: "target")
+    }
+    func rename(at position: ToolingPosition, to newName: String) async throws -> [ToolingTextEdit] {
+        if newName == "bad" { throw ToolingRenameError("Name collision") }
+        return [.init(range: .init(location: newName == "outside" ? 999 : 0, length: 6), replacement: newName)]
+    }
+
     func definition(at position: ToolingPosition) async throws -> ToolingLocation? {
         .init(uri: uri, range: .init(start: .init(line: 0, character: 0), end: .init(line: 0, character: 0)))
     }

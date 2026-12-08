@@ -92,3 +92,17 @@ Single changes retain provider incremental state, while validated sequential
 batches use a conservative full replacement. The server reads/writes protocol
 pipes only, never source files. See Markdown-LanguageKit/Docs/LanguageServer.md
 for the end-to-end trial and client configuration.
+
+### Shared LSP binding and recovery endpoints
+
+LanguageToolingSession now has defaulted Prepare Rename/Rename services and an
+explicit declaration-inclusion reference query. LanguageToolingDocument forwards
+these after validating its document lifecycle. Existing providers remain source
+compatible and unsupported operations stay opt-in.
+
+ProviderLanguageServer can expose these services with `supportsReferences` and
+`supportsRename`. The provider owns identifier validation and binding safety;
+the wire layer checks UTF-16 positions, rejects overlapping/out-of-source edits,
+and returns current-version document changes. Rename is advertised only for
+clients supporting versioned edits. LSPCodeActions shares the same negotiation
+and diagnostic-linked quick-fix encoding with the LaTeX project server.
