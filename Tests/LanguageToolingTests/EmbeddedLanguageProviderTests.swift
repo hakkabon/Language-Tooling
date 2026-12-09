@@ -189,3 +189,53 @@ extension EmbeddedLanguageProviderTests {
         }
     }
 }
+
+
+extension EmbeddedLanguageProviderTests {
+    @Test func compositionPreservesHostReferenceAndRenameQueries() async throws {
+        let session = EmbeddedLanguageProvider(host: QueryHost(), embedded: [MockProvider(id: "css", classification: "identifier")],
+            resolver: MarkerResolver()).makeToolingSession()
+        _ = try await session.analyze(.init(text: "<style>bad</style>", revision: .init(1)), change: nil)
+        #expect(try await session.references(at: .init(line: 0, character: 0), includeDeclaration: false).count == 1)
+        #expect(try await session.prepareRename(at: .init(line: 0, character: 0))?.placeholder == "host")
+        #expect(try await session.rename(at: .init(line: 0, character: 0), to: "next").count == 1)
+        #expect(try await session.references(at: .init(line: 0, character: 8)).isEmpty)
+        #expect(try await session.prepareRename(at: .init(line: 0, character: 8)) == nil)
+        await #expect(throws: ToolingRenameError.self) {
+            _ = try await session.rename(at: .init(line: 0, character: 8), to: "next")
+        }
+    }
+}
+private struct QueryHost: LanguageToolingProvider {
+    let descriptor = LanguageProviderDescriptor(id: "html", displayName: "Host", fileExtensions: [], distribution: .hostDefined, capabilities: [.semantics])
+    func makeToolingSession() -> any LanguageToolingSession { QueryHostSession() }
+}
+private actor QueryHostSession: LanguageToolingSession {
+    func analyze(_ snapshot: SourceSnapshot, change: SourceChange?) async throws -> LanguageProviderAnalysis {
+        .init(languageID: "html", revision: snapshot.revision)
+    }
+    func references(at position: ToolingPosition, includeDeclaration: Bool) async throws -> [ToolingLocation] {
+        [.init(uri: "test:host", range: .init(start: .init(line: 0, character: 0), end: .init(line: 0, character: 1)))]
+    }
+    func prepareRename(at position: ToolingPosition) async throws -> ToolingRenameTarget? {
+        .init(range: .init(start: .init(line: 0, character: 0), end: .init(line: 0, character: 1)), placeholder: "host")
+    }
+    func rename(at position: ToolingPosition, to newName: String) async throws -> [ToolingTextEdit] {
+        [.init(range: .init(location: 0, length: 1), replacement: newName)]
+    }
+}
+
+extension EmbeddedLanguageProviderTests {
+    @Test func childTransitionsRespectUnicodeAndCRLFBoundaries() async throws {
+        for (beforeText, afterText) in [("😀", "😃"), ("\u{10000}", "\u{20000}"), ("x\r\ny", "x\ny"), ("e\u{0301}", "e\u{0302}")] {
+            let session = EmbeddedLanguageProvider(host: MockProvider(id: "html", classification: "tag"),
+                embedded: [MockProvider(id: "css", classification: "identifier")], resolver: MarkerResolver()).makeToolingSession()
+            let before = SourceSnapshot(text: "<style>" + beforeText + "</style>", revision: .init(1))
+            _ = try await session.analyze(before, change: nil)
+            let change = try SourceEdit(baseRevision: before.revision, range: .init(location: 7, length: beforeText.utf16.count), replacement: afterText).applying(to: before)
+            let result = try await session.analyze(change.after, change: change)
+            #expect(result.evidence(for: "embedding")?.strategy == .incremental)
+            #expect(result.tokens.contains { $0.range == .init(location: 7, length: afterText.utf16.count) })
+        }
+    }
+}

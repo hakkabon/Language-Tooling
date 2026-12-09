@@ -175,7 +175,7 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
             },
             diagnostics: hostAnalysis.diagnostics + embeddedDiagnostics,
             recoveryEdits: hostAnalysis.recoveryEdits + embeddedRecoveryEdits,
-            embeddedRegions: regions,
+            embeddedRegions: (hostAnalysis.embeddedRegions + regions).sorted { $0.range.location < $1.range.location },
             operations: hostAnalysis.operations + embeddedOperations + [
                 .init(operation: "embedding", evidence: embeddingEvidence),
             ])
@@ -186,10 +186,9 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
         return result
     }
 
-    /// Host locations already use whole-document coordinates. Do not route
-    /// a child-region position to the host: embedded queries need their own
-    /// source-map/URI handling and are not implemented by this forwarding path.
-    func definition(at position: ToolingPosition) async throws -> ToolingLocation? {
+    /// Host queries retain whole-document coordinates. Embedded-language
+    /// queries need their own mapping/URI policy and are deliberately excluded.
+    private func hostRevision(at position: ToolingPosition) throws -> SourceRevision? {
         guard !analyzing else { throw LanguageToolingError.documentUpdateInProgress }
         guard hostQueriesValid, let text = currentText, let revision = currentRevision,
               let analysis = currentAnalysis else { throw LanguageToolingError.documentNotAnalyzed }
@@ -197,11 +196,53 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
             throw LanguageToolingError.invalidPosition(position)
         }
         if analysis.embeddedRegions.contains(where: { $0.range.location <= offset && offset < $0.range.upperBound }) { return nil }
-        let location = try await host.definition(at: position)
+        return revision
+    }
+
+    private func requireCurrent(_ revision: SourceRevision) throws {
         guard !analyzing, hostQueriesValid, currentRevision == revision else {
             throw LanguageToolingError.documentUpdateInProgress
         }
-        return location
+    }
+
+    func definition(at position: ToolingPosition) async throws -> ToolingLocation? {
+        guard let revision = try hostRevision(at: position) else { return nil }
+        let result = try await host.definition(at: position)
+        try requireCurrent(revision)
+        return result
+    }
+
+    func references(at position: ToolingPosition) async throws -> [ToolingLocation] {
+        try await references(at: position, includeDeclaration: true)
+    }
+    func references(at position: ToolingPosition, includeDeclaration: Bool) async throws -> [ToolingLocation] {
+        guard let revision = try hostRevision(at: position) else { return [] }
+        let result = try await host.references(at: position, includeDeclaration: includeDeclaration)
+        try requireCurrent(revision)
+        return result
+    }
+    func prepareRename(at position: ToolingPosition) async throws -> ToolingRenameTarget? {
+        guard let revision = try hostRevision(at: position) else { return nil }
+        let result = try await host.prepareRename(at: position)
+        try requireCurrent(revision)
+        return result
+    }
+    func rename(at position: ToolingPosition, to newName: String) async throws -> [ToolingTextEdit] {
+        guard let revision = try hostRevision(at: position) else {
+            throw ToolingRenameError("Rename inside embedded content is not supported by the host")
+        }
+        let edits = try await host.rename(at: position, to: newName)
+        try requireCurrent(revision)
+        // Host semantics must not rewrite text owned by an embedded provider.
+        let regions = currentAnalysis?.embeddedRegions ?? []
+        guard !edits.contains(where: { edit in
+            regions.contains { region in
+                edit.range.isEmpty
+                    ? region.range.location <= edit.range.location && edit.range.location < region.range.upperBound
+                    : edit.range.location < region.range.upperBound && region.range.location < edit.range.upperBound
+            }
+        }) else { throw ToolingRenameError("A host rename would edit embedded content") }
+        return edits
     }
 
     func semanticTokens() async throws -> ToolingSemanticTokensResult {
@@ -276,14 +317,32 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
         while prefix < min(old.count, new.count), old[prefix] == new[prefix] {
             prefix += 1
         }
+        let oldView = before.text.utf16, newView = after.text.utf16
+        var oldPrefix = oldView.index(oldView.startIndex, offsetBy: prefix)
+        var newPrefix = newView.index(newView.startIndex, offsetBy: prefix)
+        // SourceEdit uses String.Index boundaries. Align both sides, including
+        // surrogate pairs, CRLF and combining sequences, before building a diff.
+        while prefix > 0 && (String.Index(oldPrefix, within: before.text) == nil
+            || String.Index(newPrefix, within: after.text) == nil) {
+            prefix -= 1
+            oldPrefix = oldView.index(before: oldPrefix)
+            newPrefix = newView.index(before: newPrefix)
+        }
         var suffix = 0
         while suffix < old.count - prefix,
               suffix < new.count - prefix,
               old[old.count - suffix - 1] == new[new.count - suffix - 1] {
             suffix += 1
         }
-        let replacementUnits = new[prefix..<(new.count - suffix)]
-        let replacement = String(decoding: replacementUnits, as: UTF16.self)
+        var oldSuffix = oldView.index(oldView.endIndex, offsetBy: -suffix)
+        var newSuffix = newView.index(newView.endIndex, offsetBy: -suffix)
+        while suffix > 0 && (String.Index(oldSuffix, within: before.text) == nil
+            || String.Index(newSuffix, within: after.text) == nil) {
+            suffix -= 1
+            oldSuffix = oldView.index(after: oldSuffix)
+            newSuffix = newView.index(after: newSuffix)
+        }
+        let replacement = (after.text as NSString).substring(with: NSRange(location: prefix, length: new.count - suffix - prefix))
         return try SourceEditBatch(
             baseRevision: before.revision,
             resultRevision: after.revision,
