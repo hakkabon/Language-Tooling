@@ -205,6 +205,19 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
         }
     }
 
+    func completions(at position: ToolingPosition) async throws -> [ToolingCompletionItem] {
+        guard let revision = try hostRevision(at: position) else { return [] }
+        let result = try await host.completions(at: position)
+        try requireCurrent(revision)
+        return result
+    }
+    func hover(at position: ToolingPosition) async throws -> ToolingHover? {
+        guard let revision = try hostRevision(at: position) else { return nil }
+        let result = try await host.hover(at: position)
+        try requireCurrent(revision)
+        return result
+    }
+
     func definition(at position: ToolingPosition) async throws -> ToolingLocation? {
         guard let revision = try hostRevision(at: position) else { return nil }
         let result = try await host.definition(at: position)
@@ -250,37 +263,7 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
               let analysis = currentAnalysis else {
             throw LanguageToolingError.documentNotAnalyzed
         }
-        let map = SourceLineMap(text)
-        let source = text as NSString
-        let tokens = analysis.tokens.flatMap { token -> [ToolingSemanticToken] in
-            guard let type = semanticType(token.classification) else { return [] }
-            var pieces: [ToolingSemanticToken] = []
-            var lower = token.range.location
-            while lower < token.range.upperBound {
-                var upper = lower
-                while upper < token.range.upperBound {
-                    let unit = source.character(at: upper)
-                    if unit == 10 || unit == 13 { break }
-                    upper += 1
-                }
-                if upper > lower {
-                    pieces.append(.init(
-                        range: map.toolingRange(.init(lower, upper)),
-                        type: type,
-                        isDeclaration: token.modifiers.contains("declaration")))
-                }
-                guard upper < token.range.upperBound else { break }
-                lower = upper + 1
-                if source.character(at: upper) == 13,
-                   lower < token.range.upperBound,
-                   source.character(at: lower) == 10 {
-                    lower += 1
-                }
-            }
-            return pieces
-        }
-        return SemanticTokenEncoder.encode(
-            tokens,
+        return SemanticTokenEncoder.encode(analysis.tokens, source: text,
             resultID: "\(analysis.languageID):embedded:\(revision.rawValue)")
     }
 
@@ -360,19 +343,4 @@ private actor EmbeddedLanguageSession: LanguageToolingSession {
         lhs.location < rhs.upperBound && rhs.location < lhs.upperBound
     }
 
-    private func semanticType(_ classification: String)
-        -> ToolingSemanticTokenType? {
-        switch classification {
-        case "comment": .comment
-        case "keyword": .keyword
-        case "string", "code": .string
-        case "number": .number
-        case "constant": .constant
-        case "identifier", "variable": .variable
-        case "field", "attributeName": .field
-        case "type", "tag", "heading": .type
-        case "operator", "listMarker": .operatorToken
-        default: nil
-        }
-    }
 }

@@ -62,19 +62,23 @@ public struct ToolingCompletionItem: Hashable, Codable, Sendable, Identifiable {
     public let kind: ToolingCompletionKind
     public let detail: String
     public let insertText: String
+    /// Explicit source replacement when client word rules do not match the language.
+    public let replacementRange: ToolingRange?
     public var id: String { "\(kind.rawValue):\(label.lowercased())" }
 
     public init(
         label: String,
         kind: ToolingCompletionKind,
         detail: String,
-        insertText: String
+        insertText: String,
+        replacementRange: ToolingRange? = nil
     ) {
         precondition(!label.isEmpty)
         self.label = label
         self.kind = kind
         self.detail = detail
         self.insertText = insertText
+        self.replacementRange = replacementRange
     }
 }
 

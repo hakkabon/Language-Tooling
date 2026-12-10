@@ -82,12 +82,18 @@ query routing requires its own coordinate and URI mapping and remains separate.
 The optional `LanguageToolingLSP` product contains `LSPFrameDecoder`,
 `LanguageServerStdio` and `ProviderLanguageServer`. It is independent of AppKit
 and individual languages. The frame decoder and driver are shared with the
-LaTeX server; the provider endpoint is used by the Markdown server.
+LaTeX server; the provider endpoint is used by the Markdown and PL/0 servers.
 
 Configure supported definition queries explicitly and supply a recovery-spelling
 closure to enable quick-fix code actions. Terminal categories are never assumed
 to be editable text. Actions use client-versioned document edits. Message dispatch
-is serial; cancellation notifications do not preempt already-running analysis.
+is ordered through `LSPRequestScheduler`; its independent reader can receive
+`$/cancelRequest` while provider work is suspended or running. Cancelled queued
+queries are skipped, active query tasks receive cooperative cancellation, and
+the scheduler returns one `RequestCancelled` (-32800) response. Later document
+work waits for the cancelled provider to unwind; cancellation never skips an edit
+or forcibly interrupts a synchronous parser. Unknown/completed IDs are ignored. Intake applies backpressure at 256 pending
+messages or more than 8 MiB, bounding both tiny-message queues and large buffers.
 Single changes retain provider incremental state, while validated sequential
 batches use a conservative full replacement. The server reads/writes protocol
 pipes only, never source files. See Markdown-LanguageKit/Docs/LanguageServer.md
@@ -106,3 +112,35 @@ the wire layer checks UTF-16 positions, rejects overlapping/out-of-source edits,
 and returns current-version document changes. Rename is advertised only for
 clients supporting versioned edits. LSPCodeActions shares the same negotiation
 and diagnostic-linked quick-fix encoding with the LaTeX project server.
+
+### Completion, hover and semantic tokens
+
+Opt in with `features: .init(completion: true, hover: true, semanticTokens: true)`
+only when the provider implements those methods. `LSPLanguageFeatures` shares
+wire conversion with project servers. Completion uses plain text, optional
+provider-owned replacement ranges, standard item kinds and `isIncomplete: false`;
+resolve/snippets are not advertised. Hover contents are plaintext, never executed
+or treated as trusted HTML. Semantic tokens expose full-document results with
+an explicit standard legend and declaration/readonly modifiers; range and delta requests are not
+advertised. Streams are checked for UTF-16 boundaries, positive lengths, valid
+legend indices, single-line bounds and non-overlap before publication.
+
+`SemanticTokenEncoder.encode(_:source:resultID:)` splits absolute provider tokens
+at CR/LF boundaries. Embedded providers merge host and child classifications;
+completion/hover currently delegate to the host only, excluding child regions.
+Use `LanguageServerStdio.run` for cancellable stdio, or retain a
+`LSPRequestScheduler` for an in-process framed client. Calling a server's
+`process` serially by itself cannot deliver a cancellation while it is busy.
+Mutating analysis remains ordered; cancellation does not claim parser preemption.
+
+For a deterministic active-cancellation pipe test (including exit without closing
+stdin), build the test-only probe and run its client:
+
+```sh
+swift build -c release --package-path Tests/TransportProbe --jobs 2
+python3 Scripts/lsp-cancellation-smoke.py Tests/TransportProbe/.build/release/Probe
+```
+
+The probe is not part of the shipping products. Its suspended query provides a
+readiness barrier, so the test cannot pass by racing cancellation against an
+already-completed fast request.

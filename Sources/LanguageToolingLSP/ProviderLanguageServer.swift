@@ -22,6 +22,7 @@ public actor ProviderLanguageServer {
     private let supportsDefinitions: Bool
     private let supportsReferences: Bool
     private let supportsRename: Bool
+    private let features: LSPLanguageFeatures
     private var renameEnabled = false
     private let replacement: RecoveryReplacement?
     private var quickFixesEnabled = false
@@ -30,7 +31,9 @@ public actor ProviderLanguageServer {
     public private(set) var terminationStatus: Int32?
     public init(provider: any LanguageToolingProvider, name: String, supportsDefinitions: Bool = false,
                 recoveryReplacement: RecoveryReplacement? = nil,
-                supportsReferences: Bool = false, supportsRename: Bool = false) {
+                supportsReferences: Bool = false, supportsRename: Bool = false,
+                features: LSPLanguageFeatures = .init()) {
+        self.features = features
         self.provider = provider; self.name = name; self.supportsDefinitions = supportsDefinitions
         replacement = recoveryReplacement
         self.supportsReferences = supportsReferences
@@ -68,6 +71,7 @@ public actor ProviderLanguageServer {
             if renameEnabled { capabilities["renameProvider"] = ["prepareProvider": true] }
             quickFixesEnabled = replacement != nil && LSPCodeActions.supportsQuickFixes(client)
             if quickFixesEnabled { capabilities["codeActionProvider"] = ["codeActionKinds": ["quickfix"]] }
+            capabilities.merge(features.capabilities) { _, new in new }
             state = .running
             return encode([success(id, ["capabilities": capabilities, "serverInfo": ["name": name]])])
         }
@@ -139,6 +143,24 @@ public actor ProviderLanguageServer {
                 guard documents.removeValue(forKey: uri) != nil else { throw Invalid.params }
                 return encode([["jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
                                 "params": ["uri": uri, "diagnostics": []]]])
+            case "textDocument/completion", "textDocument/hover", "textDocument/semanticTokens/full":
+                guard let id else { return [] }
+                guard features.supports(method) else { return encode([failure(id, -32601, "Feature is not supported")]) }
+                let doc = try document(params)
+                let result: Data
+                if method == "textDocument/semanticTokens/full" {
+                    result = try LSPLanguageFeatures.semanticTokens(await doc.tooling.semanticTokens(), source: doc.snapshot.text)
+                } else {
+                    let point = try position(params["position"], text: doc.snapshot.text)
+                    if method == "textDocument/completion" {
+                        result = try LSPLanguageFeatures.completion(await doc.tooling.completions(at: point), source: doc.snapshot.text)
+                    } else {
+                        result = try LSPLanguageFeatures.hover(await doc.tooling.hover(at: point), source: doc.snapshot.text)
+                    }
+                }
+                try Task.checkCancellation()
+                let value = try JSONSerialization.jsonObject(with: result, options: [.fragmentsAllowed])
+                return encode([success(id, value)])
             case "textDocument/definition":
                 guard let id else { return [] }
                 guard supportsDefinitions else { return encode([failure(id, -32601, "Definition is not supported")]) }
@@ -205,6 +227,8 @@ public actor ProviderLanguageServer {
                 return encode([success(id, actions(doc, requested: range))])
             default: return id.map { encode([failure($0, -32601, "Method not found: \(method)")]) } ?? []
             }
+        } catch is CancellationError {
+            return id.map { encode([failure($0, -32800, "Request cancelled")]) } ?? []
         } catch let error as ToolingRenameError {
             return reject(id, method: method, code: -32803, message: error.reason)
         } catch Invalid.params {
