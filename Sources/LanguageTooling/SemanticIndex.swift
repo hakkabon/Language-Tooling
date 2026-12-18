@@ -152,8 +152,14 @@ public struct ToolingSemanticIndex: Hashable, Codable, Sendable {
         symbolsByID[id]
     }
 
+    /// A reference occurrence only; declaration sites are handled by symbol(at:).
+    /// Preserve the same inclusive caret-boundary convention for both queries.
+    public func reference(at offset: Int) -> ToolingReference? {
+        references.first { $0.range.containsCursor(offset) }
+    }
+
     public func symbol(at offset: Int) -> ToolingSymbol? {
-        if let reference = references.first(where: { $0.range.containsCursor(offset) }) {
+        if let reference = reference(at: offset) {
             return symbolsByID[reference.symbolID]
         }
         return symbols.first { $0.declarationRange.containsCursor(offset) }

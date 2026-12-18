@@ -144,3 +144,15 @@ python3 Scripts/lsp-cancellation-smoke.py Tests/TransportProbe/.build/release/Pr
 The probe is not part of the shipping products. Its suspended query provides a
 readiness barrier, so the test cannot pass by racing cancellation against an
 already-completed fast request.
+
+### Semantic query ownership
+
+`ToolingSemanticIndex.reference(at:)` returns a reference occurrence only;
+`symbol(at:)` additionally recognizes declarations. Both use the same inclusive
+caret-boundary convention and reference precedence. The index is an immutable
+value. Language kits can retain one final index per analysis rather than rebuild
+its arrays and lookup dictionaries on every navigation request.
+
+PL/0 and Pascal retain their final index in their semantic model. PL/0's typed
+symbol table preserves compiler-only facts; scope traversal and shadowing queries
+belong to this shared index. No serialized index fields or binding rules change.
